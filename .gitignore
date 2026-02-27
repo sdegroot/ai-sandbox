@@ -1,0 +1,15 @@
+# Generated Lima YAML configs
+.generated/
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment files
+.env
+.env.local
