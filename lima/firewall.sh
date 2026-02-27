@@ -16,6 +16,7 @@
 set -euo pipefail
 
 DOMAINS_FILE="/etc/claude-sandbox/allowed-domains.conf"
+AUTH_PROXY_CONF="/etc/claude-sandbox/auth-proxy.conf"
 IPSET_NAME="allowed_hosts"
 LOG_PREFIX="[claude-fw]"
 
@@ -126,6 +127,16 @@ main() {
 
     # Allow NTP
     iptables -A OUTPUT -p udp --dport 123 -j ACCEPT
+
+    # Allow auth proxy on host gateway (if configured)
+    if [[ -f "$AUTH_PROXY_CONF" ]]; then
+        # shellcheck disable=SC1090
+        source "$AUTH_PROXY_CONF"
+        if [[ -n "${AUTH_PROXY_HOST:-}" && -n "${AUTH_PROXY_PORT:-}" ]]; then
+            log_info "Allowing auth proxy: $AUTH_PROXY_HOST:$AUTH_PROXY_PORT"
+            iptables -A OUTPUT -d "$AUTH_PROXY_HOST" -p tcp --dport "$AUTH_PROXY_PORT" -j ACCEPT
+        fi
+    fi
 
     # Allow whitelisted IPs (HTTP/HTTPS)
     iptables -A OUTPUT -m set --match-set "$IPSET_NAME" dst -p tcp --dport 80 -j ACCEPT

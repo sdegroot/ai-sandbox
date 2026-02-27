@@ -46,6 +46,7 @@ Create options:
   --workspace <path>               Shorthand: mounts <path> to ~/project:rw
   --prepare                        Run prepare-workspace.sh before creating VM
   --skip-prepare                   Skip auto-prepare even if AUTO_PREPARE=true
+  --auth-proxy                     Start host-side auth proxy and configure VM to use it
 
 Run options:
   -- <args>                        Arguments passed to Claude Code
@@ -219,6 +220,7 @@ cmd_create() {
     local mounts=()
     local prepare=false
     local skip_prepare=false
+    local auth_proxy=false
 
     # Load config for AUTO_PREPARE default
     # shellcheck source=../config/default.conf
@@ -248,6 +250,10 @@ cmd_create() {
                 ;;
             --skip-prepare)
                 skip_prepare=true
+                shift
+                ;;
+            --auth-proxy)
+                auth_proxy=true
                 shift
                 ;;
             -h|--help)
@@ -332,6 +338,49 @@ cmd_create() {
     log_info "Configuring firewall..."
     copy_config_to_vm "$name" "$extra_domains"
     limactl shell "$name" sudo /usr/local/bin/claude-firewall.sh
+
+    # Configure auth proxy if requested
+    if $auth_proxy; then
+        log_info "Configuring auth proxy..."
+        local proxy_port="${AUTH_PROXY_PORT:-8787}"
+        # Lima vzNAT exposes host at gateway IP 192.168.5.2
+        local proxy_host="192.168.5.2:$proxy_port"
+
+        # Start the proxy on the host if not already running
+        "$PROJECT_ROOT/auth-proxy/proxy-ctl.sh" start --port "$proxy_port"
+
+        # Write auth proxy config so firewall.sh preserves the rule on refresh
+        limactl shell "$name" sudo bash -c \
+            "cat > /etc/claude-sandbox/auth-proxy.conf <<PROXYEOF
+AUTH_PROXY_HOST=192.168.5.2
+AUTH_PROXY_PORT=$proxy_port
+PROXYEOF"
+
+        # Allow traffic to host gateway in the firewall
+        limactl shell "$name" sudo iptables -I OUTPUT 3 \
+            -d 192.168.5.2 -p tcp --dport "$proxy_port" -j ACCEPT
+
+        # Configure git insteadOf inside the VM to route through proxy
+        limactl shell "$name" \
+            git config --global url."http://$proxy_host/github/".insteadOf "https://github.com/"
+
+        # Configure npm to use proxy registry
+        limactl shell "$name" \
+            npm config set registry "http://$proxy_host/npm/"
+
+        # Configure pip to use proxy index
+        limactl shell "$name" bash -c \
+            "mkdir -p ~/.config/pip && cat > ~/.config/pip/pip.conf <<PIPEOF
+[global]
+index-url = http://$proxy_host/pypi/simple/
+trusted-host = ${proxy_host%%:*}
+PIPEOF"
+
+        log_info "  Auth proxy configured (host: $proxy_host)"
+        log_info "  git: https://github.com/ → http://$proxy_host/github/"
+        log_info "  npm: registry → http://$proxy_host/npm/"
+        log_info "  pip: index → http://$proxy_host/pypi/simple/"
+    fi
 
     log_info ""
     log_info "Lima VM '$name' is ready. Run Claude with:"

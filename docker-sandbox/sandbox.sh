@@ -49,6 +49,7 @@ Create options:
   --skip-network            Skip network policy (allow all traffic)
   --prepare                 Run prepare-workspace.sh before creating sandbox
   --skip-prepare            Skip auto-prepare even if AUTO_PREPARE=true
+  --auth-proxy              Start host-side auth proxy and configure sandbox to use it
 
 Run options:
   -- <args>                 Arguments passed to Claude Code
@@ -130,6 +131,7 @@ cmd_create() {
     local skip_network=false
     local prepare=false
     local skip_prepare=false
+    local auth_proxy=false
 
     # Load config for AUTO_PREPARE default
     # shellcheck source=../config/default.conf
@@ -144,6 +146,7 @@ cmd_create() {
             --skip-network)   skip_network=true; shift ;;
             --prepare)        prepare=true; shift ;;
             --skip-prepare)   skip_prepare=true; shift ;;
+            --auth-proxy)     auth_proxy=true; shift ;;
             -h|--help)        usage; exit 0 ;;
             -*)               log_error "Unknown option: $1"; usage; exit 1 ;;
             *)
@@ -220,6 +223,37 @@ cmd_create() {
             policy_args+=("--config" "$config_file")
         fi
         "${policy_args[@]}"
+    fi
+
+    # Configure auth proxy if requested
+    if $auth_proxy; then
+        log_info "Configuring auth proxy..."
+        local proxy_port="${AUTH_PROXY_PORT:-8787}"
+        local proxy_host="host.docker.internal:$proxy_port"
+
+        # Start the proxy if not already running
+        "$PROJECT_ROOT/auth-proxy/proxy-ctl.sh" start --port "$proxy_port"
+
+        # Configure git insteadOf inside the sandbox to route through proxy
+        docker sandbox exec "$name" git config --global \
+            url."http://$proxy_host/github/".insteadOf "https://github.com/"
+
+        # Configure npm to use proxy registry
+        docker sandbox exec "$name" npm config set \
+            registry "http://$proxy_host/npm/"
+
+        # Configure pip to use proxy index (if pypi credentials are configured)
+        docker sandbox exec "$name" bash -c \
+            "mkdir -p ~/.config/pip && cat > ~/.config/pip/pip.conf <<PIPEOF
+[global]
+index-url = http://$proxy_host/pypi/simple/
+trusted-host = $proxy_host
+PIPEOF"
+
+        log_info "  Auth proxy configured (host: $proxy_host)"
+        log_info "  git: https://github.com/ → http://$proxy_host/github/"
+        log_info "  npm: registry → http://$proxy_host/npm/"
+        log_info "  pip: index → http://$proxy_host/pypi/simple/"
     fi
 
     log_info ""
