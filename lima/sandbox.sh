@@ -13,6 +13,7 @@
 #   ./sandbox.sh destroy <name>
 #   ./sandbox.sh status [<name>]
 #   ./sandbox.sh firewall-refresh <name>
+#   ./sandbox.sh review <name> [options]
 # =============================================================================
 set -euo pipefail
 
@@ -43,13 +44,25 @@ Create options:
   --config <path>                  Per-project config file
   --extra-domains "d1,d2"          Additional allowed domains
   --workspace <path>               Shorthand: mounts <path> to ~/project:rw
+  --prepare                        Run prepare-workspace.sh before creating VM
+  --skip-prepare                   Skip auto-prepare even if AUTO_PREPARE=true
 
 Run options:
   -- <args>                        Arguments passed to Claude Code
 
+Review options:
+  --diff                           Show full diff
+  --stat                           Show diffstat summary
+  --push                           Push after review
+  --create-pr                      Create a PR via gh CLI
+  --pr-title <title>               PR title (with --create-pr)
+
 Examples:
   # Create with a workspace (most common)
   ./sandbox.sh create my-project --workspace ~/scm/my-project
+
+  # Create with workspace preparation
+  ./sandbox.sh create my-project --workspace ~/scm/my-project --prepare
 
   # Create with explicit mounts
   ./sandbox.sh create my-project \
@@ -58,6 +71,9 @@ Examples:
 
   # Run Claude in the VM
   ./sandbox.sh run my-project
+
+  # Review Claude's work
+  ./sandbox.sh review my-project --stat --diff
 
   # Refresh firewall after DNS changes
   ./sandbox.sh firewall-refresh my-project
@@ -201,6 +217,12 @@ cmd_create() {
     local extra_domains=""
     local workspace=""
     local mounts=()
+    local prepare=false
+    local skip_prepare=false
+
+    # Load config for AUTO_PREPARE default
+    # shellcheck source=../config/default.conf
+    source "$PROJECT_ROOT/config/default.conf"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -219,6 +241,14 @@ cmd_create() {
             --extra-domains)
                 extra_domains="$2"
                 shift 2
+                ;;
+            --prepare)
+                prepare=true
+                shift
+                ;;
+            --skip-prepare)
+                skip_prepare=true
+                shift
                 ;;
             -h|--help)
                 usage
@@ -264,6 +294,22 @@ cmd_create() {
         log_info "Loading project config: $config_file"
         # shellcheck disable=SC1090
         source "$config_file"
+    fi
+
+    # Workspace preparation
+    if [[ -n "$workspace" ]]; then
+        local should_prepare=false
+        if $prepare; then
+            should_prepare=true
+        elif [[ "${AUTO_PREPARE:-false}" == "true" ]] && ! $skip_prepare; then
+            should_prepare=true
+        fi
+
+        if $should_prepare; then
+            log_info "Preparing workspace..."
+            "$PROJECT_ROOT/prepare-workspace.sh" "$workspace"
+            log_info ""
+        fi
     fi
 
     check_lima
@@ -403,6 +449,64 @@ cmd_firewall_refresh() {
     log_info "Firewall refreshed"
 }
 
+cmd_review() {
+    local name=""
+    local review_args=()
+    local workspace=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --workspace)
+                workspace="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -*)
+                review_args+=("$1")
+                # Options that take a value
+                if [[ "$1" == "--pr-title" || "$1" == "--pr-base" || "$1" == "--log-count" || "$1" == "--since" ]]; then
+                    review_args+=("$2")
+                    shift
+                fi
+                shift
+                ;;
+            *)
+                if [[ -z "$name" ]]; then
+                    name="$1"
+                else
+                    log_error "Unexpected argument: $1"
+                    usage
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$name" ]]; then
+        log_error "Sandbox name is required"
+        usage
+        exit 1
+    fi
+
+    # Try to find workspace from generated YAML if not explicitly provided
+    if [[ -z "$workspace" ]]; then
+        local yaml_file="$PROJECT_ROOT/.generated/$name.yaml"
+        if [[ -f "$yaml_file" ]]; then
+            # Extract first writable mount location from YAML
+            workspace=$(grep -A2 'writable: true' "$yaml_file" | grep 'location:' | head -1 | sed 's/.*location: *"\(.*\)"/\1/' | sed 's/"//g') || true
+        fi
+    fi
+
+    if [[ -z "$workspace" ]]; then
+        log_error "Could not determine workspace path for VM '$name'."
+        log_error "Use --workspace or run post-review.sh directly: ./post-review.sh <workspace-path>"
+        exit 1
+    fi
+
+    "$PROJECT_ROOT/post-review.sh" "$workspace" "${review_args[@]}"
+}
+
 # --- Main dispatch ---
 
 main() {
@@ -422,6 +526,7 @@ main() {
         destroy)          cmd_destroy "${1:-}" ;;
         status)           cmd_status "${1:-}" ;;
         firewall-refresh) cmd_firewall_refresh "${1:-}" ;;
+        review)           cmd_review "$@" ;;
         -h|--help)        usage; exit 0 ;;
         *)
             log_error "Unknown command: $command"

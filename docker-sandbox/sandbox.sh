@@ -13,6 +13,7 @@
 #   ./sandbox.sh destroy <name>
 #   ./sandbox.sh status [<name>]
 #   ./sandbox.sh network-log [<name>]
+#   ./sandbox.sh review <name> [options]
 # =============================================================================
 set -euo pipefail
 
@@ -38,6 +39,7 @@ Commands:
   destroy <name>      Remove a sandbox completely
   status [<name>]     Show sandbox status (all or specific)
   network-log         Show network proxy logs
+  review <name>       Review Claude's work (commits, diff) and optionally push
 
 Create options:
   --workspace <path>        Host directory to mount (required)
@@ -45,19 +47,31 @@ Create options:
   --extra-domains "d1,d2"   Additional allowed domains (comma-separated)
   --template <image>        Custom Docker sandbox template image
   --skip-network            Skip network policy (allow all traffic)
+  --prepare                 Run prepare-workspace.sh before creating sandbox
+  --skip-prepare            Skip auto-prepare even if AUTO_PREPARE=true
 
 Run options:
   -- <args>                 Arguments passed to Claude Code
+
+Review options:
+  --diff                    Show full diff
+  --stat                    Show diffstat summary
+  --push                    Push after review
+  --create-pr               Create a PR via gh CLI
+  --pr-title <title>        PR title (with --create-pr)
 
 General options:
   -h, --help                Show this help
 
 Examples:
-  # Create a sandbox for a project
-  ./sandbox.sh create my-project --workspace ~/scm/my-project
+  # Create a sandbox for a project (with workspace preparation)
+  ./sandbox.sh create my-project --workspace ~/scm/my-project --prepare
 
   # Run Claude in the sandbox
   ./sandbox.sh run my-project
+
+  # Review Claude's work and push
+  ./sandbox.sh review my-project --diff --push
 
   # Run Claude with extra args
   ./sandbox.sh run my-project -- --continue
@@ -114,6 +128,12 @@ cmd_create() {
     local extra_domains=""
     local template=""
     local skip_network=false
+    local prepare=false
+    local skip_prepare=false
+
+    # Load config for AUTO_PREPARE default
+    # shellcheck source=../config/default.conf
+    source "$PROJECT_ROOT/config/default.conf"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -122,6 +142,8 @@ cmd_create() {
             --extra-domains)  extra_domains="$2"; shift 2 ;;
             --template)       template="$2"; shift 2 ;;
             --skip-network)   skip_network=true; shift ;;
+            --prepare)        prepare=true; shift ;;
+            --skip-prepare)   skip_prepare=true; shift ;;
             -h|--help)        usage; exit 0 ;;
             -*)               log_error "Unknown option: $1"; usage; exit 1 ;;
             *)
@@ -153,6 +175,20 @@ cmd_create() {
     if [[ ! -d "$workspace" ]]; then
         log_error "Workspace directory does not exist: $workspace"
         exit 1
+    fi
+
+    # Workspace preparation
+    local should_prepare=false
+    if $prepare; then
+        should_prepare=true
+    elif [[ "${AUTO_PREPARE:-false}" == "true" ]] && ! $skip_prepare; then
+        should_prepare=true
+    fi
+
+    if $should_prepare; then
+        log_info "Preparing workspace..."
+        "$PROJECT_ROOT/prepare-workspace.sh" "$workspace"
+        log_info ""
     fi
 
     check_docker
@@ -318,6 +354,59 @@ cmd_network_log() {
     docker sandbox network log "${args[@]}"
 }
 
+cmd_review() {
+    local name=""
+    local review_args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            -*)
+                review_args+=("$1")
+                # Options that take a value
+                if [[ "$1" == "--pr-title" || "$1" == "--pr-base" || "$1" == "--log-count" || "$1" == "--since" ]]; then
+                    review_args+=("$2")
+                    shift
+                fi
+                shift
+                ;;
+            *)
+                if [[ -z "$name" ]]; then
+                    name="$1"
+                else
+                    log_error "Unexpected argument: $1"
+                    usage
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$name" ]]; then
+        log_error "Sandbox name is required"
+        usage
+        exit 1
+    fi
+
+    # Resolve workspace from sandbox inspect (Docker sandbox stores the workspace path)
+    # For now, we try to extract it from the sandbox metadata
+    # Fallback: user must have passed the workspace path when creating
+    check_docker
+
+    # Docker sandbox inspect to find the workspace path
+    local workspace=""
+    workspace=$(docker sandbox inspect "$name" 2>/dev/null | grep -o '"Source":"[^"]*"' | head -1 | cut -d'"' -f4) || true
+
+    if [[ -z "$workspace" ]]; then
+        log_error "Could not determine workspace path for sandbox '$name'."
+        log_error "Use post-review.sh directly: ./post-review.sh <workspace-path>"
+        exit 1
+    fi
+
+    "$PROJECT_ROOT/post-review.sh" "$workspace" "${review_args[@]}"
+}
+
 # --- Main dispatch ---
 
 main() {
@@ -338,6 +427,7 @@ main() {
         destroy)     cmd_destroy "${1:-}" ;;
         status)      cmd_status "${1:-}" ;;
         network-log) cmd_network_log "$@" ;;
+        review)      cmd_review "$@" ;;
         -h|--help)   usage; exit 0 ;;
         *)
             log_error "Unknown command: $command"
