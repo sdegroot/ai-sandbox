@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-02-27
+
+### Added
+- **Workspace preparation** — `prepare-workspace.sh` auto-detects package managers (npm/yarn/pnpm, pip/poetry/uv, Go, Cargo, Maven, Gradle) and installs dependencies using host credentials before sandbox creation
+- **Post-session review** — `post-review.sh` shows Claude's commits and diffs, optionally pushes or creates PRs via `gh` CLI using host credentials
+- **Auth proxy** — `auth-proxy/proxy.js` is a host-side reverse proxy that injects authentication headers for GitHub, npm, and PyPI. Read-only enforcement blocks git push, npm publish, and pip upload by default
+- **Proxy management** — `auth-proxy/proxy-ctl.sh` provides start/stop/status/restart/logs commands for the proxy daemon
+- **`--prepare` flag** — both `docker-sandbox/sandbox.sh` and `lima/sandbox.sh` support `--prepare` to run workspace preparation before sandbox creation. Controlled by `AUTO_PREPARE` config setting
+- **`--auth-proxy` flag** — both sandbox managers support `--auth-proxy` to start the host-side proxy and configure git/npm/pip inside the sandbox to route through it
+- **`review` subcommand** — both sandbox managers support `review` for post-session review of Claude's work
+- **Credential isolation tests** — `test/test-credential-isolation.sh` verifies no tokens, SSH keys, or auth material leaked into the sandbox
+- **Auth proxy tests** — `test/test-auth-proxy.sh` verifies proxy routing, credential injection, and write-operation blocking
+- **Auth proxy config** — `config/default.conf` now includes `AUTH_PROXY_PORT`, `AUTH_PROXY_CREDENTIALS`, and `AUTO_PREPARE` settings
+
+### Changed
+- **Lima firewall** — `lima/firewall.sh` now reads `/etc/claude-sandbox/auth-proxy.conf` to preserve auth proxy firewall rules across refreshes
+
 ## [0.1.0] - 2026-02-27
 
 ### Added

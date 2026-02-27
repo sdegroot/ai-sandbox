@@ -13,3 +13,7 @@
 # Environment files
 .env
 .env.local
+
+# Credentials (never commit real tokens)
+credentials.conf
+!credentials.conf.example

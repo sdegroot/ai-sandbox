@@ -27,14 +27,14 @@ Full Linux VM via Apple Virtualization.framework (VZ backend). Network restricti
 # 1. Set your API key
 export ANTHROPIC_API_KEY="sk-ant-..."
 
-# 2. Create a sandbox for your project
-./docker-sandbox/sandbox.sh create my-project --workspace ~/scm/my-project
+# 2. Create a sandbox for your project (with dependency preparation)
+./docker-sandbox/sandbox.sh create my-project --workspace ~/scm/my-project --prepare
 
 # 3. Run Claude with full autonomy
 ./docker-sandbox/sandbox.sh run my-project
 
-# 4. (Optional) Open a debug shell
-./docker-sandbox/sandbox.sh shell my-project
+# 4. Review Claude's work (commits, diff summary)
+./docker-sandbox/sandbox.sh review my-project
 
 # 5. When done, stop and clean up
 ./docker-sandbox/sandbox.sh stop my-project
@@ -50,15 +50,91 @@ brew install lima
 # 1. Set your API key
 export ANTHROPIC_API_KEY="sk-ant-..."
 
-# 2. Create a VM sandbox
-./lima/sandbox.sh create my-project --workspace ~/scm/my-project
+# 2. Create a VM sandbox (with dependency preparation)
+./lima/sandbox.sh create my-project --workspace ~/scm/my-project --prepare
 
 # 3. Run Claude inside the VM
 ./lima/sandbox.sh run my-project
 
-# 4. Stop and clean up
+# 4. Review Claude's work
+./lima/sandbox.sh review my-project
+
+# 5. Stop and clean up
 ./lima/sandbox.sh stop my-project
 ./lima/sandbox.sh destroy my-project
+```
+
+## Credential Handling
+
+Claude Code in the sandbox has **no access to host credentials** — no tokens in env vars, no SSH keys, no `.npmrc` auth. Two mechanisms handle authenticated operations:
+
+### Workspace Preparation (Default)
+
+Before sandbox creation, `prepare-workspace.sh` runs dependency installs using **host credentials**. This handles the common case where dependencies need authentication at install time but not during development.
+
+```bash
+# Explicit preparation
+./docker-sandbox/sandbox.sh create my-project --workspace ~/scm/my-project --prepare
+
+# Or set AUTO_PREPARE=true in config/default.conf (default)
+./docker-sandbox/sandbox.sh create my-project --workspace ~/scm/my-project
+```
+
+The script auto-detects package managers: npm/yarn/pnpm, pip/poetry/uv, Go modules, Cargo, Maven, Gradle.
+
+### Auth Proxy (Opt-in)
+
+For projects that need private repository access **during** the session (e.g., `git clone` of private repos), enable the host-side reverse auth proxy:
+
+```bash
+# 1. Configure credentials (one-time)
+cp auth-proxy/credentials.conf.example ~/.safe-ai/credentials.conf
+# Edit with your tokens (fine-grained, read-only, scoped to specific repos)
+
+# 2. Create sandbox with proxy
+./docker-sandbox/sandbox.sh create my-project --workspace ~/scm/my-project --auth-proxy
+```
+
+The proxy intercepts requests from the sandbox and injects auth headers:
+
+```
+Sandbox                          Host Proxy              Internet
+───────                          ──────────              ────────
+git clone https://github.com/org/repo
+  ↓ (rewritten by insteadOf)
+GET http://HOST:8787/github/org/repo    → adds auth header
+                                        → GET https://github.com/org/repo ──→
+```
+
+**Read-only enforcement** — the proxy blocks write operations by default:
+- `git push` (git-receive-pack) is blocked
+- `npm publish` (PUT) is blocked
+- `pip upload` (POST) is blocked
+
+Manage the proxy independently:
+```bash
+./auth-proxy/proxy-ctl.sh start    # Start proxy daemon
+./auth-proxy/proxy-ctl.sh status   # Check if running
+./auth-proxy/proxy-ctl.sh logs     # Tail proxy log
+./auth-proxy/proxy-ctl.sh stop     # Stop proxy
+```
+
+### Post-Session Review
+
+After Claude finishes, review the work and push using **host credentials**:
+
+```bash
+# Show commits and diff summary
+./post-review.sh ~/scm/my-project --log --stat
+
+# Full diff review then push
+./post-review.sh ~/scm/my-project --log --diff --push
+
+# Or via the sandbox command
+./docker-sandbox/sandbox.sh review my-project --diff --push
+
+# Create a PR
+./post-review.sh ~/scm/my-project --create-pr --pr-title "Add feature X"
 ```
 
 ## Configuration
@@ -120,6 +196,19 @@ Run inside a sandbox to verify the environment:
 
 # Test sandbox environment (Docker, Node, Claude, git, filesystem)
 ./docker-sandbox/sandbox.sh exec my-project bash /path/to/test/test-sandbox.sh
+
+# Test credential isolation (verify no tokens leaked into sandbox)
+./docker-sandbox/sandbox.sh exec my-project bash /path/to/test/test-credential-isolation.sh
+```
+
+Run on the host to verify the auth proxy:
+
+```bash
+# Start the proxy first
+./auth-proxy/proxy-ctl.sh start
+
+# Run proxy tests (verifies routing, auth injection, write blocking)
+./test/test-auth-proxy.sh
 ```
 
 ## Command Reference
@@ -129,12 +218,15 @@ Run inside a sandbox to verify the environment:
 | Command | Description |
 |---------|-------------|
 | `create <name> --workspace <path>` | Create a new sandbox with host directory |
+| `create ... --prepare` | Run dependency install before creation |
+| `create ... --auth-proxy` | Enable host-side auth proxy for private repos |
 | `run <name> [-- args]` | Start Claude Code in the sandbox |
 | `shell <name>` | Open a bash shell for debugging |
 | `exec <name> <cmd>` | Execute a command inside the sandbox |
 | `stop <name>` | Stop a running sandbox |
 | `destroy <name>` | Remove a sandbox completely |
 | `status [<name>]` | Show sandbox status |
+| `review <name> [--diff] [--push]` | Review Claude's commits and optionally push |
 | `network-log` | Show network proxy logs |
 
 ### Lima VM (`lima/sandbox.sh`)
@@ -142,13 +234,26 @@ Run inside a sandbox to verify the environment:
 | Command | Description |
 |---------|-------------|
 | `create <name> --workspace <path>` | Create a new VM with host directory |
+| `create ... --prepare` | Run dependency install before creation |
+| `create ... --auth-proxy` | Enable host-side auth proxy for private repos |
 | `create <name> --mount <h>:<g>:<rw\|ro>` | Create with explicit mount mapping |
 | `run <name> [-- args]` | Start Claude Code in the VM |
 | `shell <name>` | Open an SSH shell into the VM |
 | `stop <name>` | Stop the VM |
 | `destroy <name>` | Delete the VM completely |
 | `status [<name>]` | Show VM status |
+| `review <name> [--diff] [--push]` | Review Claude's commits and optionally push |
 | `firewall-refresh <name>` | Re-resolve DNS and update iptables |
+
+### Auth Proxy (`auth-proxy/proxy-ctl.sh`)
+
+| Command | Description |
+|---------|-------------|
+| `start [--port N] [--config path]` | Start the proxy daemon |
+| `stop` | Stop the proxy |
+| `status` | Show if proxy is running |
+| `restart` | Stop and start the proxy |
+| `logs` | Tail proxy log output |
 
 ## Architecture
 
@@ -156,7 +261,7 @@ Run inside a sandbox to verify the environment:
 safe-ai/
 ├── config/
 │   ├── allowed-domains.conf    # Domain allowlist (shared by both tracks)
-│   ├── default.conf            # Default resource limits
+│   ├── default.conf            # Default resource limits + auth proxy config
 │   └── example-project.conf    # Example per-project override
 ├── docker-sandbox/
 │   ├── sandbox.sh              # Docker sandbox lifecycle manager
@@ -165,9 +270,17 @@ safe-ai/
 │   ├── sandbox.sh              # Lima VM lifecycle manager
 │   ├── claude-sandbox.yaml.tpl # VM definition template
 │   └── firewall.sh             # iptables-based firewall
+├── auth-proxy/
+│   ├── proxy.js                # Reverse auth proxy (injects credentials)
+│   ├── proxy-ctl.sh            # Proxy daemon management (start/stop/status)
+│   └── credentials.conf.example # Example credential configuration
+├── prepare-workspace.sh        # Pre-session dependency install (host-side)
+├── post-review.sh              # Post-session review & push (host-side)
 └── test/
     ├── test-network-policy.sh  # Network filtering verification
-    └── test-sandbox.sh         # Environment verification
+    ├── test-sandbox.sh         # Environment verification
+    ├── test-credential-isolation.sh # Credential leak detection (runs in sandbox)
+    └── test-auth-proxy.sh      # Proxy behavior verification (runs on host)
 ```
 
 ## Trade-offs
